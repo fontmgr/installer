@@ -188,18 +188,39 @@ __printf_rule() {
   printf -v rule '%*s' "$COMPOSEMGR_TERM_COLS" ''
   __printf_head "${rule// /-}"
 }
+# Align compose output, drop per-layer pull progress, and colorize by status; no escape codes when NO_COLOR is set or color is off
 __format_compose_output() {
   local field_width=$((COMPOSEMGR_TERM_COLS - 20))
+  local c_kind="" c_good="" c_warn="" c_busy="" c_bad="" c_rst=""
   ((field_width <= 45)) || field_width=45
   ((field_width >= 12)) || field_width=12
-  awk -v field_width="$field_width" '
+  if [ -z "${NO_COLOR+x}" ] && [ "$SHOW_RAW" != "true" ]; then
+    c_kind=$'\033[34m' c_good=$'\033[32m' c_warn=$'\033[33m' c_busy=$'\033[36m' c_bad=$'\033[31m' c_rst=$'\033[0m'
+  fi
+  awk -v field_width="$field_width" -v c_kind="$c_kind" -v c_good="$c_good" -v c_warn="$c_warn" -v c_busy="$c_busy" -v c_bad="$c_bad" -v c_rst="$c_rst" '
+    function status_color(word, lower) {
+      lower = tolower(word)
+      if (lower ~ /^(error|failed|unhealthy|exited|dead)/) return c_bad
+      if (lower ~ /^(stopped|killed)/) return c_warn
+      if (lower ~ /^(started|running|created|recreated|healthy|pulled|built|removed|copied)/) return c_good
+      if (lower ~ /^(starting|creating|recreate|stopping|removing|killing|waiting|pulling|building|restarting)/) return c_busy
+      return ""
+    }
+    $1 ~ /^[0-9a-f]+$/ && length($1) >= 12 && NF >= 2 { next }
     {
       if (($1 == "Container" || $1 == "Image" || $1 == "Network" || $1 == "Volume" || $1 == "Service") && NF >= 3) {
         label = $1 " " $2
         detail = $0
         sub(/^[[:space:]]*[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+/, "", detail)
         sub(/[[:space:]]+$/, "", detail)
-        printf " %-*s %s\n", field_width, label, detail
+        pad = field_width - length(label)
+        if (pad < 0) pad = 0
+        color = status_color(detail)
+        printf " %s%s%s %s%*s %s%s%s\n", c_kind, $1, c_rst, $2, pad, "", color, detail, (color == "" ? "" : c_rst)
+      } else if (tolower($0) ~ /(error|failed)/) {
+        printf "%s%s%s\n", c_bad, $0, c_rst
+      } else if (tolower($0) ~ /(warn)/) {
+        printf "%s%s%s\n", c_warn, $0, c_rst
       } else {
         print
       }
@@ -838,7 +859,15 @@ __docker_compose_cmd() {
     compose_args+=(-f "$COMPOSEMGR_CWD/$COMPOSEMGR_DOCKER_COMPOSE_FILE_NAME" "$@")
     if [ "$compose_progress" = "yes" ]; then
       case "${1:-}" in
-      up | down | restart | pull | build | create | start | stop | rm | push | kill | scale)
+      pull)
+        # pull is silent on success; the captured output is shown only when it fails
+        local pull_output="" pull_status=0
+        pull_output="$(docker compose "${compose_options[@]}" "${compose_args[@]}" 2>&1)"
+        pull_status=$?
+        [ "$pull_status" -eq 0 ] || printf '%s\n' "$pull_output" | __format_compose_output
+        return "$pull_status"
+        ;;
+      up | down | restart | build | create | start | stop | rm | push | kill | scale)
         docker compose "${compose_options[@]}" "${compose_args[@]}" 2>&1 | __format_compose_output
         local compose_status=${PIPESTATUS[0]}
         return "$compose_status"
@@ -1099,8 +1128,7 @@ __remove_files() {
   local pname="$(__project_name "$1")"
   local directories="$(eval echo $(__get_project_dir) | sed 's|/srv/'$USER'/docker,||g' | tr ',' '\n')"
   local files="$(ls -A "$COMPOSEMGR_CWD" | grep -Ev "$COMPOSEMGR_DOCKER_COMPOSE_FILE_NAME|$COMPOSEMGR_DEFAULT_ENV_FILE$|app.env$")"
-  printf_cyan "Running docker compose down for $pname"
-  if __compose_down; then
+  if __compose_down "$1"; then
     printf_blue "Removing the directories for $pname"
     docker image prune -f >/dev/null 2>&1
     exitCode=$?
@@ -1114,7 +1142,9 @@ __remove_files() {
 # - - - - - - - - - - - - - - - - - - - - - - - - -
 __compose_down() {
   local exitCode=0
+  local pname="$(__project_name "$1")"
   if __is_docker_compose; then
+    printf_cyan "Running docker compose down for $pname"
     __docker_compose_cmd down --remove-orphans
     exitCode=$?
   else
